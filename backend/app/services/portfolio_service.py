@@ -210,6 +210,47 @@ def create_position(conn: sqlite3.Connection, payload: PositionCreate) -> Positi
         """,
         (allocation_category, sector, security_id),
     )
+    latest_row = conn.execute(
+        "SELECT MAX(snapshot_date) AS latest_date FROM positions WHERE account_id = ?",
+        (account_id,),
+    ).fetchone()
+    latest_snapshot_date = latest_row["latest_date"] if latest_row else None
+
+    if latest_snapshot_date and snapshot_date > latest_snapshot_date:
+        # Carry forward existing holdings from the account's latest snapshot so
+        # adding one manual position does not shadow the rest of the account.
+        existing_rows = conn.execute(
+            """
+            SELECT import_id, security_id, acquisition_date, lot_number, units,
+                   per_unit_cost_basis, total_cost_basis, per_unit_fmv, total_fmv, currency
+            FROM positions
+            WHERE account_id = ? AND snapshot_date = ?
+            """,
+            (account_id, latest_snapshot_date),
+        ).fetchall()
+        for row in existing_rows:
+            if (
+                row["security_id"] == security_id
+                and (row["lot_number"] or "") == (lot_number or "")
+                and (row["acquisition_date"] or "") == (acquisition_date or "")
+            ):
+                continue
+            insert_position(
+                conn,
+                import_id=row["import_id"],
+                account_id=account_id,
+                security_id=row["security_id"],
+                snapshot_date=snapshot_date,
+                acquisition_date=row["acquisition_date"],
+                lot_number=row["lot_number"],
+                units=row["units"],
+                per_unit_cost_basis=row["per_unit_cost_basis"],
+                total_cost_basis=row["total_cost_basis"],
+                per_unit_fmv=row["per_unit_fmv"],
+                total_fmv=row["total_fmv"],
+                currency=row["currency"],
+            )
+
     import_id = insert_import(
         conn,
         broker_id=broker_id,
@@ -237,6 +278,37 @@ def create_position(conn: sqlite3.Connection, payload: PositionCreate) -> Positi
         total_fmv=total_fmv,
         currency=currency,
     )
+
+    if latest_snapshot_date and snapshot_date < latest_snapshot_date:
+        # Also carry the newly added position forward to the account's latest
+        # snapshot so it is visible in current positions.
+        already_on_latest = conn.execute(
+            """
+            SELECT 1 FROM positions
+            WHERE account_id = ? AND snapshot_date = ? AND security_id = ?
+              AND COALESCE(lot_number, '') = COALESCE(?, '')
+              AND COALESCE(acquisition_date, '') = COALESCE(?, '')
+            LIMIT 1
+            """,
+            (account_id, latest_snapshot_date, security_id, lot_number, acquisition_date),
+        ).fetchone()
+        if not already_on_latest:
+            position_id = insert_position(
+                conn,
+                import_id=import_id,
+                account_id=account_id,
+                security_id=security_id,
+                snapshot_date=latest_snapshot_date,
+                acquisition_date=acquisition_date,
+                lot_number=lot_number,
+                units=payload.units,
+                per_unit_cost_basis=per_unit_cost_basis,
+                total_cost_basis=total_cost_basis,
+                per_unit_fmv=per_unit_fmv,
+                total_fmv=total_fmv,
+                currency=currency,
+            )
+
     return get_position(conn, position_id)
 
 
